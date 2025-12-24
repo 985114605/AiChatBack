@@ -1,0 +1,40 @@
+package com.aichat.service;
+
+import com.aichat.dto.ChatDtos;
+import com.aichat.entity.ChatMessage;
+import com.aichat.entity.ChatSession;
+
+import java.util.List;
+
+public interface ChatService {
+
+    ChatSession createSession(ChatDtos.CreateSessionRequest request, Long userId);
+
+    List<ChatSession> listSessionsByType(String type, Long userId);
+
+    List<ChatMessage> listMessages(Long sessionId, Long userId);
+
+    ChatDtos.ChatResponse chat(ChatDtos.ChatRequest request, Long userId);
+
+    /**
+     * 游戏会话创建后，让AI先发第一条消息
+     */
+    ChatDtos.ChatResponse initGameFirstMessage(Long sessionId, Long userId);
+
+    /**
+     * 自定义人格会话创建后，让AI先发第一条消息（自我介绍）
+     */
+    ChatDtos.ChatResponse initPersonaFirstMessage(Long sessionId, Long userId);
+
+    /**
+     * 重命名会话标题
+     */
+    void renameSession(Long sessionId, Long userId, String newTitle);
+
+    /**
+     * 逻辑删除会话
+     */
+    void deleteSession(Long sessionId, Long userId);
+}
+
+

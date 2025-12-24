@@ -1,0 +1,80 @@
+server:
+  port: 8083
+  servlet:
+    context-path: /aichat
+
+spring:
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://127.0.0.1:3306/chat?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai
+    username: your-database-username
+    password: your-database-password
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 50MB
+  web:
+    resources:
+      static-locations: classpath:/static/,file:uploads/
+  redis:
+    host: 127.0.0.1
+    port: 6379
+    password: your-redis-password
+    database: 2  # 使用 DB2
+    timeout: 5000ms
+  mail:
+    host: smtp.qq.com
+    port: 587
+    username: your-email@qq.com
+    password: your-email-password
+    default-encoding: UTF-8
+    properties:
+      mail:
+        smtp:
+          auth: true
+          starttls:
+            enable: true
+            required: true
+          socketFactory:
+            class: javax.net.ssl.SSLSocketFactory
+  ai:
+    openai:
+      api-key: your-openai-api-key
+      # 使用 Medicine 项目中的 DashScope 兼容模式作为 OpenAI 兼容接口
+      # 注意：Spring AI 会在 base-url 后自动追加 /v1/**，
+      # 这里不要再带 /v1，避免出现 /v1/v1 的 404。
+      base-url: https://dashscope.aliyuncs.com/compatible-mode
+      chat:
+        options:
+          model: qwen-vl-max
+          temperature: 0.7
+          max-tokens: 2000
+      embedding:
+        options:
+          # DashScope OpenAI 兼容接口的向量模型名称
+          # 旧的 text-embedding-ada-002 在 DashScope 中不存在，否则会报 404 model_not_found
+          model: text-embedding-v1
+
+sky:
+  alioss:
+    endpoint: oss-cn-guangzhou.aliyuncs.com
+    access-key-id: your-access-key-id
+    access-key-secret: your-access-key-secret
+    bucket-name: your-bucket-name
+
+logging:
+  level:
+    root: info
+    com.aichat: debug
+
+jwt:
+  secret: your-secret-key-should-be-at-least-256-bits-long-for-security-purposes-please-change-this-in-production
+  expiration: 43200000  # 12小时 = 43200000毫秒
+
