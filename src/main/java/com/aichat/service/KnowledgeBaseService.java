@@ -82,20 +82,14 @@ public class KnowledgeBaseService {
     }
 
     /**
-     * 应用启动完成后异步加载知识库（不阻塞应用启动）
+     * 应用启动完成后异步加载知识库（已禁用，不再加载Python.pdf）
      */
     @EventListener(ApplicationReadyEvent.class)
     @Async
     public void init() {
-        logger.info("【知识库初始化】开始异步加载知识库...");
-        try {
-            loadKnowledgeBase();
-            logger.info("【知识库初始化】成功加载 {} 个文档片段", knowledgeBase.size());
-        } catch (Exception e) {
-            logger.error("【知识库初始化】失败: {}", e.getMessage(), e);
-            // 即使失败也不影响应用运行，只是知识库功能不可用
-            logger.warn("【知识库初始化】知识库功能暂时不可用，但应用可以正常运行");
-        }
+        // 已禁用知识库加载，不再使用Python.pdf
+        logger.info("【知识库初始化】知识库功能已禁用，不再加载Python.pdf");
+        loaded = true; // 标记为已加载，避免后续检查报错
     }
 
     /**

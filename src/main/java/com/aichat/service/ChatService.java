@@ -35,6 +35,21 @@ public interface ChatService {
      * 逻辑删除会话
      */
     void deleteSession(Long sessionId, Long userId);
+
+    /**
+     * 保存临时消息到Redis（用户发送消息但AI还未回复时）
+     */
+    void saveTempMessage(Long sessionId, Long userId, ChatMessage tempMessage);
+
+    /**
+     * 获取临时消息（用于切换会话后恢复显示）
+     */
+    List<ChatMessage> getTempMessages(Long sessionId, Long userId);
+
+    /**
+     * 删除临时消息（AI回复完成后调用）
+     */
+    void deleteTempMessages(Long sessionId, Long userId);
 }
 
 

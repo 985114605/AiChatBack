@@ -137,6 +137,41 @@ public class ChatController {
     }
 
     /**
+     * 保存临时消息（用户发送消息但AI还未回复时）
+     */
+    @PostMapping("/sessions/{sessionId}/temp-messages")
+    public Map<String, Object> saveTempMessage(@PathVariable Long sessionId,
+                                                @RequestBody ChatDtos.ChatMessageDto messageDto,
+                                                jakarta.servlet.http.HttpServletRequest httpRequest) {
+        Long userId = requestUtil.getUserIdFromRequest(httpRequest);
+        if (userId == null) {
+            throw new IllegalArgumentException("未登录或token无效");
+        }
+        ChatMessage tempMessage = new ChatMessage();
+        // 生成临时ID（使用负数，避免与数据库ID冲突）
+        Long tempId = null;
+        if (messageDto.getId() != null) {
+            tempId = messageDto.getId();
+            // 如果ID是正数且很大（可能是时间戳），转换为负数
+            if (tempId > 0 && tempId > 1000000000000L) {
+                tempId = -tempId;
+            }
+        } else {
+            tempId = -System.currentTimeMillis(); // 使用负数时间戳作为临时ID
+        }
+        tempMessage.setId(tempId);
+        tempMessage.setRole(messageDto.getRole());
+        tempMessage.setContent(messageDto.getContent());
+        tempMessage.setImageUrls(messageDto.getImageUrls());
+        // 使用服务器当前时间，而不是前端发送的时间，确保时间准确
+        tempMessage.setCreateTime(java.time.LocalDateTime.now());
+        chatService.saveTempMessage(sessionId, userId, tempMessage);
+        Map<String, Object> result = new HashMap<>();
+        result.put("success", true);
+        return result;
+    }
+
+    /**
      * 发送消息并获取 AI 回复
      */
     @PostMapping("/chat")

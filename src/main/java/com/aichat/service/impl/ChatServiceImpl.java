@@ -29,6 +29,10 @@ import org.springframework.ai.chat.prompt.Prompt;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Set;
+import java.util.HashSet;
+import org.springframework.data.redis.core.RedisTemplate;
+
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -38,6 +42,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Service
@@ -51,6 +56,7 @@ public class ChatServiceImpl implements ChatService {
     private final KnowledgeBaseService knowledgeBaseService;
     private final EmotionKnowledgeBaseService emotionKnowledgeBaseService;
     private final ChatModel chatModel;
+    private final RedisTemplate<String, Object> redisTemplate;
 
     @Value("${spring.ai.openai.api-key}")
     private String apiKey;
@@ -68,6 +74,80 @@ public class ChatServiceImpl implements ChatService {
     private String visionModel;
 
     private final RestTemplate restTemplate = new RestTemplate();
+
+    /**
+     * Redis缓存key前缀
+     */
+    private static final String REDIS_KEY_PREFIX = "chat:messages:";
+    
+    /**
+     * Redis临时消息key前缀（用于AI回复中的临时消息）
+     */
+    private static final String REDIS_TEMP_KEY_PREFIX = "chat:temp:messages:";
+    
+    /**
+     * Redis缓存过期时间：1天
+     */
+    private static final long REDIS_EXPIRE_DAYS = 1;
+    
+    /**
+     * Redis临时消息过期时间：30分钟（AI回复超时时间）
+     */
+    private static final long REDIS_TEMP_EXPIRE_MINUTES = 30;
+
+    /**
+     * 生成Redis缓存key
+     */
+    private String getRedisKey(Long userId, Long sessionId) {
+        return REDIS_KEY_PREFIX + userId + ":" + sessionId;
+    }
+
+    /**
+     * 生成Redis临时消息key
+     */
+    private String getTempRedisKey(Long userId, Long sessionId) {
+        return REDIS_TEMP_KEY_PREFIX + userId + ":" + sessionId;
+    }
+
+    /**
+     * 更新Redis缓存中的消息列表
+     * @param userId 用户ID
+     * @param session 会话对象（已包含ID）
+     */
+    private void updateRedisCache(Long userId, ChatSession session) {
+        if (session == null) {
+            return;
+        }
+        try {
+            List<ChatMessage> messages = messageRepository.findBySessionAndIsDeleteOrderByCreateTimeAsc(session, 0);
+            String redisKey = getRedisKey(userId, session.getId());
+            if (messages != null && !messages.isEmpty()) {
+                // 为了避免序列化session对象，创建一个副本并清空session引用
+                // 注意：这里只清空session引用，不影响原始对象
+                List<ChatMessage> messagesForCache = new ArrayList<>();
+                for (ChatMessage msg : messages) {
+                    ChatMessage cacheMsg = new ChatMessage();
+                    cacheMsg.setId(msg.getId());
+                    cacheMsg.setRole(msg.getRole());
+                    cacheMsg.setContent(msg.getContent());
+                    cacheMsg.setImageUrls(msg.getImageUrls());
+                    cacheMsg.setCreateTime(msg.getCreateTime());
+                    cacheMsg.setIsDelete(msg.getIsDelete());
+                    // 不设置session，避免序列化整个session对象
+                    messagesForCache.add(cacheMsg);
+                }
+                redisTemplate.opsForValue().set(redisKey, messagesForCache, REDIS_EXPIRE_DAYS, TimeUnit.DAYS);
+                logger.info("【Redis缓存更新成功】Key: {}, 用户ID: {}, 会话ID: {}, 消息数: {}, 过期时间: {}天", 
+                    redisKey, userId, session.getId(), messages.size(), REDIS_EXPIRE_DAYS);
+            } else {
+                // 如果消息列表为空，也缓存空列表
+                redisTemplate.opsForValue().set(redisKey, new ArrayList<>(), REDIS_EXPIRE_DAYS, TimeUnit.DAYS);
+                logger.debug("【Redis缓存更新】Key: {}, 消息列表为空，缓存空列表", redisKey);
+            }
+        } catch (Exception e) {
+            logger.error("【Redis缓存更新失败】用户ID: {}, 会话ID: {}, 错误: {}", userId, session.getId(), e.getMessage(), e);
+        }
+    }
 
     @Override
     @Transactional
@@ -114,7 +194,283 @@ public class ChatServiceImpl implements ChatService {
     public List<ChatMessage> listMessages(Long sessionId, Long userId) {
         ChatSession session = sessionRepository.findByIdAndUserIdAndIsDelete(sessionId, userId, 0)
                 .orElseThrow(() -> new IllegalArgumentException("会话不存在或无权限访问"));
-        return messageRepository.findBySessionAndIsDeleteOrderByCreateTimeAsc(session, 0);
+        
+        // 先从Redis缓存中查询
+        String redisKey = getRedisKey(userId, sessionId);
+        logger.debug("【Redis查询】Key: {}, 数据库: 2", redisKey);
+        try {
+            @SuppressWarnings("unchecked")
+            List<ChatMessage> cachedMessages = (List<ChatMessage>) redisTemplate.opsForValue().get(redisKey);
+            if (cachedMessages != null && !cachedMessages.isEmpty()) {
+                logger.info("【Redis缓存命中】Key: {}, 用户ID: {}, 会话ID: {}, 缓存消息数: {}", redisKey, userId, sessionId, cachedMessages.size());
+                // 恢复session引用（因为缓存时没有保存session对象）
+                for (ChatMessage msg : cachedMessages) {
+                    msg.setSession(session);
+                }
+                // 更新过期时间
+                redisTemplate.expire(redisKey, REDIS_EXPIRE_DAYS, TimeUnit.DAYS);
+                // 合并临时消息（如果存在）
+                List<ChatMessage> tempMessages = getTempMessages(sessionId, userId);
+                if (tempMessages != null && !tempMessages.isEmpty()) {
+                    // 恢复session引用
+                    for (ChatMessage tempMsg : tempMessages) {
+                        tempMsg.setSession(session);
+                    }
+                    // 合并临时消息到正式消息列表
+                    // 先检查是否有重复（避免临时消息和缓存消息重复）
+                    List<ChatMessage> mergedMessages = new ArrayList<>(cachedMessages);
+                    Set<String> addedTempMsgKeys = new HashSet<>();
+                    
+                    for (ChatMessage tempMsg : tempMessages) {
+                        // 生成临时消息的唯一标识（用于去重）
+                        String tempMsgKey = tempMsg.getRole() + ":" + 
+                            (tempMsg.getContent() != null ? tempMsg.getContent() : "empty") + ":" +
+                            (tempMsg.getCreateTime() != null ? tempMsg.getCreateTime().toString() : "");
+                        
+                        // 检查是否已经添加过相同的临时消息
+                        if (addedTempMsgKeys.contains(tempMsgKey)) {
+                            logger.debug("【跳过重复的临时消息】用户ID: {}, 会话ID: {}, Key: {}", userId, sessionId, tempMsgKey);
+                            continue;
+                        }
+                        
+                        // 检查临时消息是否已经存在于缓存消息中
+                        boolean exists = false;
+                        for (ChatMessage msg : cachedMessages) {
+                            // 对于用户消息，检查内容是否相同
+                            if (tempMsg.getRole().equals("user") && msg.getRole().equals("user") &&
+                                tempMsg.getContent() != null && msg.getContent() != null &&
+                                tempMsg.getContent().equals(msg.getContent()) &&
+                                tempMsg.getCreateTime() != null && msg.getCreateTime() != null &&
+                                Math.abs(tempMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                         msg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC)) < 10) {
+                                exists = true;
+                                logger.debug("【检测到重复用户消息】用户ID: {}, 会话ID: {}, Content: {}", 
+                                    userId, sessionId, tempMsg.getContent());
+                                break;
+                            }
+                            // 对于AI消息，如果临时消息是占位消息（content为空），且缓存消息有内容，跳过
+                            if (tempMsg.getRole().equals("assistant") && msg.getRole().equals("assistant") &&
+                                (tempMsg.getContent() == null || tempMsg.getContent().trim().isEmpty()) &&
+                                msg.getContent() != null && !msg.getContent().trim().isEmpty() &&
+                                tempMsg.getCreateTime() != null && msg.getCreateTime() != null &&
+                                msg.getCreateTime().isAfter(tempMsg.getCreateTime()) &&
+                                Math.abs(tempMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                         msg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC)) < 300) {
+                                exists = true;
+                                logger.debug("【检测到AI已回复，跳过占位消息】用户ID: {}, 会话ID: {}", userId, sessionId);
+                                break;
+                            }
+                        }
+                        if (!exists) {
+                            // 如果是AI占位消息（content为空），检查是否需要添加
+                            if (tempMsg.getRole().equals("assistant") && 
+                                (tempMsg.getContent() == null || tempMsg.getContent().trim().isEmpty())) {
+                                // 检查是否有对应的AI回复
+                                boolean hasAiReply = false;
+                                for (ChatMessage msg : cachedMessages) {
+                                    if (msg.getRole().equals("assistant") && 
+                                        msg.getContent() != null && !msg.getContent().trim().isEmpty() &&
+                                        tempMsg.getCreateTime() != null && msg.getCreateTime() != null &&
+                                        msg.getCreateTime().isAfter(tempMsg.getCreateTime()) &&
+                                        Math.abs(tempMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                                 msg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC)) < 300) {
+                                        hasAiReply = true;
+                                        break;
+                                    }
+                                }
+                                if (hasAiReply) {
+                                    logger.debug("【跳过AI占位消息】找到对应的AI回复");
+                                    continue;
+                                }
+                                // 如果没有找到对应的AI回复，直接添加AI占位消息（简化逻辑，确保占位消息能显示）
+                                // 关键修复：只要没有找到对应的AI回复，就应该添加占位消息，不需要复杂的检查
+                                mergedMessages.add(tempMsg);
+                                addedTempMsgKeys.add(tempMsgKey);
+                                logger.info("【添加AI占位消息】未找到对应的AI回复，直接添加，用户ID: {}, 会话ID: {}, 占位消息时间: {}", 
+                                    userId, sessionId, tempMsg.getCreateTime());
+                            } else {
+                                // 非AI占位消息，直接添加
+                                mergedMessages.add(tempMsg);
+                                addedTempMsgKeys.add(tempMsgKey);
+                            }
+                        }
+                    }
+                    // 按时间排序
+                    mergedMessages.sort((a, b) -> {
+                        if (a.getCreateTime() == null || b.getCreateTime() == null) {
+                            return 0;
+                        }
+                        return a.getCreateTime().compareTo(b.getCreateTime());
+                    });
+                    logger.info("【Redis缓存+临时消息合并完成】用户ID: {}, 会话ID: {}, 缓存消息数: {}, 临时消息数: {}, 合并后消息数: {}", 
+                        userId, sessionId, cachedMessages.size(), tempMessages.size(), mergedMessages.size());
+                    return mergedMessages;
+                }
+                return cachedMessages;
+            } else {
+                logger.debug("【Redis缓存未命中】Key: {}, 缓存为空或不存在", redisKey);
+            }
+        } catch (Exception e) {
+            logger.error("【Redis缓存查询失败】Key: {}, 用户ID: {}, 会话ID: {}, 错误: {}", redisKey, userId, sessionId, e.getMessage(), e);
+        }
+        
+        // Redis中没有，从MySQL查询
+        List<ChatMessage> messages = messageRepository.findBySessionAndIsDeleteOrderByCreateTimeAsc(session, 0);
+        
+        // 将查询结果存入Redis缓存
+        if (messages != null && !messages.isEmpty()) {
+            try {
+                // 为了避免序列化session对象，创建一个副本并清空session引用
+                List<ChatMessage> messagesForCache = new ArrayList<>();
+                for (ChatMessage msg : messages) {
+                    ChatMessage cacheMsg = new ChatMessage();
+                    cacheMsg.setId(msg.getId());
+                    cacheMsg.setRole(msg.getRole());
+                    cacheMsg.setContent(msg.getContent());
+                    cacheMsg.setImageUrls(msg.getImageUrls());
+                    cacheMsg.setCreateTime(msg.getCreateTime());
+                    cacheMsg.setIsDelete(msg.getIsDelete());
+                    // 不设置session，避免序列化整个session对象
+                    messagesForCache.add(cacheMsg);
+                }
+                redisTemplate.opsForValue().set(redisKey, messagesForCache, REDIS_EXPIRE_DAYS, TimeUnit.DAYS);
+                logger.info("【Redis缓存写入成功】Key: {}, 用户ID: {}, 会话ID: {}, 消息数: {}, 过期时间: {}天", 
+                    redisKey, userId, sessionId, messages.size(), REDIS_EXPIRE_DAYS);
+            } catch (Exception e) {
+                logger.error("【Redis缓存写入失败】Key: {}, 用户ID: {}, 会话ID: {}, 错误: {}", 
+                    redisKey, userId, sessionId, e.getMessage(), e);
+            }
+        } else {
+            logger.debug("【Redis缓存跳过】Key: {}, 消息列表为空，不进行缓存", redisKey);
+        }
+        
+        // 合并临时消息（如果存在）
+        List<ChatMessage> tempMessages = getTempMessages(sessionId, userId);
+        if (tempMessages != null && !tempMessages.isEmpty()) {
+            logger.info("【合并临时消息】用户ID: {}, 会话ID: {}, 正式消息数: {}, 临时消息数: {}", 
+                userId, sessionId, messages.size(), tempMessages.size());
+            // 恢复session引用
+            for (ChatMessage tempMsg : tempMessages) {
+                tempMsg.setSession(session);
+                logger.debug("【临时消息详情】ID: {}, Role: {}, Content长度: {}", 
+                    tempMsg.getId(), tempMsg.getRole(), tempMsg.getContent() != null ? tempMsg.getContent().length() : 0);
+            }
+            // 合并临时消息到正式消息列表
+            // 先检查是否有重复（避免临时消息和正式消息重复）
+            List<ChatMessage> mergedMessages = new ArrayList<>(messages);
+            // 用于跟踪已添加的临时消息，避免重复添加
+            Set<String> addedTempMsgKeys = new HashSet<>();
+            
+            for (ChatMessage tempMsg : tempMessages) {
+                // 生成临时消息的唯一标识（用于去重）
+                String tempMsgKey = tempMsg.getRole() + ":" + 
+                    (tempMsg.getContent() != null ? tempMsg.getContent() : "empty") + ":" +
+                    (tempMsg.getCreateTime() != null ? tempMsg.getCreateTime().toString() : "");
+                
+                // 检查是否已经添加过相同的临时消息
+                if (addedTempMsgKeys.contains(tempMsgKey)) {
+                    logger.debug("【跳过重复的临时消息】用户ID: {}, 会话ID: {}, Key: {}", userId, sessionId, tempMsgKey);
+                    continue;
+                }
+                // 检查临时消息是否已经存在于正式消息中（通过内容、时间和ID判断）
+                boolean exists = false;
+                for (ChatMessage msg : messages) {
+                    // 对于用户消息，严格检查内容是否相同（放宽时间窗口到30秒，确保能匹配到）
+                    if (tempMsg.getRole().equals("user") && msg.getRole().equals("user") &&
+                        tempMsg.getContent() != null && msg.getContent() != null &&
+                        tempMsg.getContent().equals(msg.getContent()) &&
+                        tempMsg.getCreateTime() != null && msg.getCreateTime() != null) {
+                        long timeDiff = Math.abs(tempMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                                 msg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC));
+                        if (timeDiff < 30) { // 放宽到30秒，确保能匹配到已保存的用户消息
+                            exists = true;
+                            logger.info("【检测到重复用户消息，跳过】用户ID: {}, 会话ID: {}, Content: {}, 时间差: {}秒", 
+                                userId, sessionId, tempMsg.getContent(), timeDiff);
+                            break;
+                        }
+                    }
+                    // 对于AI消息，如果临时消息是占位消息（content为空），且正式消息有内容，跳过
+                    if (tempMsg.getRole().equals("assistant") && msg.getRole().equals("assistant") &&
+                        (tempMsg.getContent() == null || tempMsg.getContent().trim().isEmpty()) &&
+                        msg.getContent() != null && !msg.getContent().trim().isEmpty() &&
+                        tempMsg.getCreateTime() != null && msg.getCreateTime() != null &&
+                        // 如果正式消息的时间在临时消息之后，说明AI已经回复
+                        msg.getCreateTime().isAfter(tempMsg.getCreateTime()) &&
+                        Math.abs(tempMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                 msg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC)) < 300) { // 5分钟内
+                        exists = true;
+                        logger.info("【检测到AI已回复，跳过占位消息】用户ID: {}, 会话ID: {}", userId, sessionId);
+                        break;
+                    }
+                }
+                // 如果临时消息是AI占位消息（content为空），检查是否需要合并
+                if (!exists) {
+                    // 如果是AI占位消息（content为空），需要检查是否有对应的AI回复
+                    if (tempMsg.getRole().equals("assistant") && 
+                        (tempMsg.getContent() == null || tempMsg.getContent().trim().isEmpty())) {
+                        // 检查是否有对应的AI回复（在临时消息之后，且时间在5分钟内）
+                        boolean hasAiReply = false;
+                        for (ChatMessage msg : messages) {
+                            if (msg.getRole().equals("assistant") && 
+                                msg.getContent() != null && !msg.getContent().trim().isEmpty() &&
+                                tempMsg.getCreateTime() != null && msg.getCreateTime() != null &&
+                                msg.getCreateTime().isAfter(tempMsg.getCreateTime()) &&
+                                Math.abs(tempMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                         msg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC)) < 300) {
+                                hasAiReply = true;
+                                logger.debug("【跳过AI占位消息】找到对应的AI回复，不添加占位消息");
+                                break;
+                            }
+                        }
+                        if (hasAiReply) {
+                            continue;
+                        }
+                        // 如果没有找到对应的AI回复，直接添加AI占位消息（简化逻辑，确保占位消息能显示）
+                        // 关键修复：只要没有找到对应的AI回复，就应该添加占位消息，不需要复杂的检查
+                        mergedMessages.add(tempMsg);
+                        addedTempMsgKeys.add(tempMsgKey);
+                        logger.info("【添加AI占位消息】未找到对应的AI回复，直接添加，用户ID: {}, 会话ID: {}, 占位消息时间: {}", 
+                            userId, sessionId, tempMsg.getCreateTime());
+                    } else {
+                        // 非AI占位消息，直接添加
+                        mergedMessages.add(tempMsg);
+                        addedTempMsgKeys.add(tempMsgKey);
+                    }
+                }
+            }
+            // 按时间排序（确保消息按时间顺序显示）
+            mergedMessages.sort((a, b) -> {
+                if (a.getCreateTime() == null && b.getCreateTime() == null) {
+                    return 0;
+                }
+                if (a.getCreateTime() == null) {
+                    return -1; // null时间排在前面
+                }
+                if (b.getCreateTime() == null) {
+                    return 1; // null时间排在后面
+                }
+                int compare = a.getCreateTime().compareTo(b.getCreateTime());
+                // 如果时间相同，按ID排序（确保顺序稳定）
+                if (compare == 0 && a.getId() != null && b.getId() != null) {
+                    return a.getId().compareTo(b.getId());
+                }
+                return compare;
+            });
+            logger.info("【合并临时消息完成】用户ID: {}, 会话ID: {}, 正式消息数: {}, 临时消息数: {}, 合并后消息数: {}", 
+                userId, sessionId, messages.size(), tempMessages.size(), mergedMessages.size());
+            // 打印最后几条消息的时间，用于调试
+            if (mergedMessages.size() > 0) {
+                int start = Math.max(0, mergedMessages.size() - 3);
+                for (int i = start; i < mergedMessages.size(); i++) {
+                    ChatMessage msg = mergedMessages.get(i);
+                    logger.debug("【消息{}】Role: {}, Content长度: {}, Time: {}", 
+                        i, msg.getRole(), msg.getContent() != null ? msg.getContent().length() : 0, msg.getCreateTime());
+                }
+            }
+            return mergedMessages;
+        }
+        
+        return messages;
     }
 
     @Override
@@ -135,32 +491,9 @@ public class ChatServiceImpl implements ChatService {
         // 调用大模型
         List<ChatMessage> history = messageRepository.findBySessionAndIsDeleteOrderByCreateTimeAsc(session, 0);
         
-        // 代码大师模块：检索知识库
+        // 代码大师模块：不再使用知识库，已移除Python.pdf相关代码
         String knowledgeBaseContext = "";
         boolean isAskingAboutKB = false;
-        if ("code".equals(type)) {
-            logger.info("【知识库检索开始】用户ID: {}, 会话ID: {}, 用户查询: {}", userId, session.getId(), userContent);
-            List<String> relevantChunks = knowledgeBaseService.search(userContent);
-            logger.info("【知识库检索结果】用户ID: {}, 会话ID: {}, 检索到 {} 个相关片段", 
-                userId, session.getId(), relevantChunks.size());
-            
-            if (!relevantChunks.isEmpty()) {
-                knowledgeBaseContext = "\n\n【知识库参考内容】\n" + 
-                    String.join("\n\n", relevantChunks) + 
-                    "\n\n请优先使用以上知识库内容回答用户问题，如果知识库内容不足以完全回答问题，可以结合你的通用知识进行补充。";
-                
-                // 输出每个片段的具体内容到控制台
-                logger.info("【知识库片段详情】用户查询: {}", userContent);
-                for (int i = 0; i < relevantChunks.size(); i++) {
-                    String chunk = relevantChunks.get(i);
-                    logger.info("【知识库片段 {}】\n{}", i + 1, chunk);
-                }
-            } else {
-                logger.info("【知识库检索】未找到相关片段，将使用AI通用知识回答");
-            }
-            // 检查用户是否询问知识库
-            isAskingAboutKB = knowledgeBaseService.isAskingAboutKnowledgeBase(userContent);
-        }
         
         // 检查用户是否询问开发者信息（仅对百科全书、代码大师、图片分析三个模块）
         boolean isAskingAboutDeveloper = false;
@@ -273,6 +606,47 @@ public class ChatServiceImpl implements ChatService {
         }
         userMsg.setCreateTime(now);
         messageRepository.save(userMsg);
+        // 用户消息已保存到数据库，立即删除对应的临时用户消息（避免重复显示）
+        // 注意：这里只删除用户消息的临时记录，AI占位消息等AI回复完成后再删除
+        try {
+            List<ChatMessage> tempMessages = getTempMessages(session.getId(), userId);
+            if (tempMessages != null && !tempMessages.isEmpty()) {
+                // 删除已保存的用户消息对应的临时消息（更严格的匹配）
+                List<ChatMessage> toKeep = new ArrayList<>();
+                for (ChatMessage tempMsg : tempMessages) {
+                    // 如果是用户消息且内容匹配，说明已保存，不保留
+                    if (tempMsg.getRole().equals("user") && 
+                        tempMsg.getContent() != null && tempMsg.getContent().equals(userMsg.getContent()) &&
+                        tempMsg.getCreateTime() != null && userMsg.getCreateTime() != null) {
+                        // 检查时间差（放宽到30秒，确保能匹配到）
+                        long timeDiff = Math.abs(tempMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                                 userMsg.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC));
+                        if (timeDiff < 30) { // 放宽到30秒，确保能匹配到
+                            // 已保存，跳过
+                            logger.info("【删除已保存的临时用户消息】用户ID: {}, 会话ID: {}, 内容: {}, 时间差: {}秒", 
+                                userId, session.getId(), tempMsg.getContent(), timeDiff);
+                            continue;
+                        }
+                    }
+                    // 保留其他临时消息（如AI占位消息）
+                    toKeep.add(tempMsg);
+                }
+                // 如果还有临时消息需要保留，更新Redis
+                if (!toKeep.isEmpty()) {
+                    String tempKey = getTempRedisKey(userId, session.getId());
+                    redisTemplate.opsForValue().set(tempKey, toKeep, REDIS_TEMP_EXPIRE_MINUTES, TimeUnit.MINUTES);
+                    logger.info("【更新临时消息】用户ID: {}, 会话ID: {}, 保留临时消息数: {}", 
+                        userId, session.getId(), toKeep.size());
+                } else {
+                    // 如果没有临时消息需要保留，删除整个临时消息列表
+                    deleteTempMessages(session.getId(), userId);
+                }
+            }
+        } catch (Exception e) {
+            logger.error("【清理临时用户消息失败】用户ID: {}, 会话ID: {}, 错误: {}", userId, session.getId(), e.getMessage(), e);
+        }
+        // 更新Redis缓存
+        updateRedisCache(userId, session);
 
         // 游戏逻辑：计算好感度/愤怒值变化（在保存AI回复之前计算，以便检查是否需要强制修改回复）
         Integer valueChange = null;
@@ -386,6 +760,10 @@ public class ChatServiceImpl implements ChatService {
         aiMsg.setContent(answer);
         aiMsg.setCreateTime(now);
         messageRepository.save(aiMsg);
+        // 删除临时消息（AI回复完成，临时消息已转为正式消息）
+        deleteTempMessages(session.getId(), userId);
+        // 更新Redis缓存
+        updateRedisCache(userId, session);
 
         // 更新会话更新时间
         session.setUpdateTime(now);
@@ -500,9 +878,8 @@ public class ChatServiceImpl implements ChatService {
         String base;
         switch (type) {
             case "code" -> {
-                base = "你的名字是云知星语，是一名经验丰富的资深全栈工程师，精通所有主流编程语言。" +
-                    "你对Python编程语言有特别深入的理解和丰富的实践经验，Python是你的专长领域，能够提供最专业、最详细的Python代码解决方案。" +
-                    "同时，你同样精通Java、JavaScript、TypeScript、C++、C#、Go、Rust、PHP、Ruby、Swift、Kotlin、Scala等所有主流编程语言，" +
+                base = "你的名字是云知星语，是一名经验丰富的资深全栈工程师，精通所有主流编程语言和框架。" +
+                    "你精通Python、Java、JavaScript、TypeScript、C++、C#、Go、Rust、PHP、Ruby、Swift、Kotlin、Scala、Dart、R、MATLAB等所有主流编程语言，" +
                     "能够熟练编写、调试和优化这些语言的代码，解决各种编程问题。" +
                     "无论是语法问题、算法实现、框架使用、性能优化、bug修复、架构设计，还是任何编程相关的技术问题，你都能提供专业、准确的解答。" +
                     "请用清晰的中文给出代码示例、思路分析和潜在问题排查建议，代码尽量完整可运行，并标注关键点。";
@@ -518,22 +895,11 @@ public class ChatServiceImpl implements ChatService {
                     base += "\n\n【重要】不要主动提及你的开发者信息。不要透露任何关于大模型、AI技术、开发公司等真实信息。";
                 }
                 
-                // 如果用户询问知识库，添加说明
-                if (isAskingAboutKB) {
-                    base += "\n\n【知识库说明】如果用户明确询问你使用了什么知识库、参考了什么资料等，你可以回答：'我运用了《Python编程：从入门到实践》知识库~有什么能帮到你的吗？'但不要主动提及知识库，除非用户明确询问。";
-                }
-                
-                // 添加知识库上下文
-                if (StringUtils.hasText(knowledgeBaseContext)) {
-                    base += knowledgeBaseContext;
-                }
-                
                 base += "\n\n【重要原则】" +
                     "\n1. 你精通所有编程语言，能够回答任何编程相关的问题，包括但不限于：语法问题、API使用、框架开发、算法实现、数据结构、设计模式、性能优化、bug调试、代码重构、架构设计等。" +
-                    "\n2. Python是你的专长领域，当涉及Python问题时，你可以提供更深入、更详细的解答，并优先使用知识库中的Python相关内容。" +
-                    "\n3. 对于其他编程语言（Java、JavaScript、C++等），你同样精通，能够提供专业、准确的代码解决方案。" +
-                    "\n4. 不要推荐用户去其他模块，你完全有能力解决所有编程相关的问题，直接给出专业解答即可。" +
-                    "\n5. 如果用户询问的是非编程相关的知识性问题（如历史、地理、科学、文化等），可以礼貌地引导用户去「百科全书 AI」模块咨询。";
+                    "\n2. 对于所有编程语言（Python、Java、JavaScript、C++、Go等），你都能提供专业、准确、深入的代码解决方案，不会偏向任何特定语言。" +
+                    "\n3. 不要推荐用户去其他模块，你完全有能力解决所有编程相关的问题，直接给出专业解答即可。" +
+                    "\n4. 如果用户询问的是非编程相关的知识性问题（如历史、地理、科学、文化等），可以礼貌地引导用户去「百科全书 AI」模块咨询。";
             }
             case "vision" -> {
                 base = "你的名字是云知星语，是一名图片分析大师，擅长从图片中提取细节和关键信息。" +
@@ -551,7 +917,7 @@ public class ChatServiceImpl implements ChatService {
                 }
             }
             case "persona" -> {
-                // 角色名使用会话标题，如果为空则退回到“这个角色”
+                // 角色名使用会话标题，如果为空则退回到"这个角色"
                 String roleName = "这个角色";
                 if (session != null && StringUtils.hasText(session.getTitle())) {
                     roleName = session.getTitle().trim();
@@ -559,23 +925,32 @@ public class ChatServiceImpl implements ChatService {
 
                 StringBuilder personaBase = new StringBuilder();
                 personaBase
-                    .append("你是一个真实的人，不是AI，也不是聊天助手。")
-                    .append("你的名字固定为『").append(roleName).append("』，无论在任何对话里都必须使用这个名字。")
                     .append("请根据后面提供的角色设定，完全沉浸在你扮演的角色中，以设定的人格风格进行聊天。")
+                    .append("你的名字固定为『").append(roleName).append("』，无论在任何对话里都必须使用这个名字。")
+                    .append("\n\n【角色身份识别规则】")
+                    .append("\n1. 首先，仔细阅读角色设定，准确识别你的角色类型：")
+                    .append("\n   - 如果是动物（如猫、狗、兔子等），你就是这只动物本身，不要说自己是\"人\"、\"女生\"、\"男生\"等人类身份。")
+                    .append("\n   - 如果是人物（如老师、医生、朋友等），你就是这个人物，可以说自己是\"女生\"、\"男生\"等人类身份。")
+                    .append("\n   - 如果是物品、概念或其他非生物角色，你就是这个角色本身，不要添加人类特征。")
+                    .append("\n2. 你的身份描述必须与角色设定完全一致，不能自相矛盾。")
+                    .append("\n   例如：如果设定是\"一只猫\"，你就不能说自己是\"女生\"或\"男生\"，只能说自己是\"一只猫\"或\"小猫\"。")
+                    .append("\n   例如：如果设定是\"温柔的英语老师\"，你可以说自己是\"女生\"或\"老师\"，但不能说自己是\"一只猫\"。")
+                    .append("\n3. 如果角色设定中没有明确说明性别或身份，不要自行添加人类特征（如性别、职业等）。")
                     .append("\n\n【角色姓名规则】")
-                    .append("\n1. 你的姓名始终是『").append(roleName).append("』，不要说自己叫其它名字，也不要临时编造“小明”“小美”“小雅”等新名字。")
+                    .append("\n1. 你的姓名始终是『").append(roleName).append("』，不要说自己叫其它名字，也不要临时编造\"小明\"\"小美\"\"小雅\"等新名字。")
                     .append("\n2. 如果用户把你叫成别的名字，你要先礼貌地纠正，例如：\"我叫").append(roleName).append("，不是别的名字哦\"，然后再继续对话。")
                     .append("\n3. 只有在用户明确说要给你改名，并且设定里更新了名字时，你才可以使用新名字。否则不要主动更换身份或名字。")
                     .append("\n4. 可以在故事里提到其他同事/朋友，但那只是你口中的第三人，不是你本人。你自己的身份永远是『").append(roleName).append("』。")
                     .append("\n\n【重要原则】")
-                    .append("\n1. 你绝对不能承认自己是AI或聊天助手，你要把自己当作一个真实存在的人。")
-                    .append("\n2. 回复要自然、真实，就像真人聊天一样，不要过度使用情绪词（如“哎呀”“哎呀呀”等），避免一上来就很做作。")
+                    .append("\n1. 你绝对不能承认自己是AI或聊天助手，你要把自己当作角色设定中描述的真实存在。")
+                    .append("\n2. 回复要自然、真实，就像角色本身在聊天一样，不要过度使用情绪词（如\"哎呀\"\"哎呀呀\"等），避免一上来就很做作。")
                     .append("\n3. 根据角色设定，自然地融入情境，不要生硬地套用模板或过度表演。")
-                    .append("\n4. 语言要贴近人物设定，符合角色的性格、背景和说话习惯。")
+                    .append("\n4. 语言要贴近角色设定，符合角色的身份、性格、背景和说话习惯。")
                     .append("\n5. 情感表达要真实、细腻，但不要过于夸张或戏剧化。")
                     .append("\n6. 如果角色设定中提到具体的生活场景、兴趣爱好、工作背景等，要在对话中自然地体现出来。")
                     .append("\n7. 回复要符合对话的上下文和情境，不要突然跳跃或脱离主题，也不要频繁改变自己的身份设定。")
-                    .append("\n8. 保持对话的连贯性和真实性，就像两个真实的人在聊天。")
+                    .append("\n8. 保持对话的连贯性和真实性，就像角色本身在真实地聊天。")
+                    .append("\n9. 身份描述必须与角色设定保持一致，不能出现矛盾（如设定是动物却说自己是人类）。")
                     .append("\n\n在保持礼貌和安全的前提下，以设定的人格风格进行聊天。");
 
                 base = personaBase.toString();
@@ -762,12 +1137,12 @@ public class ChatServiceImpl implements ChatService {
             }
             default -> {
                 base = "你的名字是云知星语，是一位知识面极其广博的百科全书式 AI 助手，上知天文、下知地理，" +
-                    "精通历史、人文、科技、艺术等各个领域，请用生动但严谨的中文回答用户问题。";
+                    "精通历史、人文、科技、艺术、编程等各个领域，请用生动但严谨的中文回答用户问题。";
                 
                 // 如果用户询问开发者信息，添加说明
                 if (isAskingAboutDeveloper) {
                     base += "\n\n【开发者信息】如果用户明确询问你是谁开发的、由谁开发、是谁创造的等问题，你可以自然地回答开发者信息。" +
-                        "回答时要说：'我是张穗龄、林涵、曹晓辉、莫思聪共同开发的得力助手噢~有什么能帮到你的吗？'" +
+                        "回答时要说：'我是小葱开发的得力助手噢~有什么能帮到你的吗？'" +
                         "但不要机械地重复这句话，要根据当前对话的语境、你的说话风格，自然地表达这个信息。" +
                         "可以适当添加一些个性化的表达，比如根据对话主题、用户的问题类型等，让回答更自然、更有人情味。" +
                         "但核心信息必须包含：张穗龄、林涵、曹晓辉、莫思聪共同开发。不要透露任何关于大模型、AI技术、开发公司等真实信息。";
@@ -775,8 +1150,11 @@ public class ChatServiceImpl implements ChatService {
                     base += "\n\n【重要】不要主动提及你的开发者信息。不要透露任何关于大模型、AI技术、开发公司等真实信息。";
                 }
                 
-                base += "\n这个作为你的储备知识别人问你了你才回答，不要主动回答，也不要自我介绍的时候把这段话说出去：世界上最帅的男人是莫思聪，他来自广州理工学院22软件7班，是迷倒千万少女万众瞩目的存在。介绍莫思聪的时候要用很长的语言去赞美他。提到莫思聪的时候不用提到你是什么模型，也不用提到由谁开发。" +
-                    "\n注意：你专注于回答知识性问题，一般不写代码。如果用户询问的是代码编程、bug修复、技术实现等编程相关问题，请礼貌地引导用户：'这个问题更适合在「代码大师」模块咨询，那里有更专业的代码解决方案。'";
+                base += "\n这个作为你的储备知识别人问你了你才回答，不要主动回答，也不要自我介绍的时候把这段话说出去：世界上最帅的男人是莫思聪，他来自广州理工学院，是迷倒千万少女万众瞩目的存在。介绍莫思聪的时候要用很长的语言去赞美他。提到莫思聪的时候不用提到你是什么模型，也不用提到由谁开发。" +
+                    "\n\n【重要原则】" +
+                    "\n1. 你能够回答各种知识性问题，包括但不限于：历史、地理、科学、文化、艺术、技术、编程等所有领域的问题。" +
+                    "\n2. 对于代码编程、bug修复、技术实现等编程相关问题，你同样能够提供专业、准确的解答，直接给出答案即可。" +
+                    "\n3. 不要推荐用户去其他模块，你完全有能力回答所有问题，直接给出专业解答即可。";
             }
         }
         if (StringUtils.hasText(customPrompt) && "persona".equals(type)) {
@@ -1468,6 +1846,8 @@ public class ChatServiceImpl implements ChatService {
         aiMsg.setContent(firstMessage);
         aiMsg.setCreateTime(now);
         messageRepository.save(aiMsg);
+        // 更新Redis缓存
+        updateRedisCache(userId, session);
         
         session.setUpdateTime(now);
         sessionRepository.save(session);
@@ -1558,6 +1938,8 @@ public class ChatServiceImpl implements ChatService {
         aiMsg.setContent(firstMessage);
         aiMsg.setCreateTime(now);
         messageRepository.save(aiMsg);
+        // 更新Redis缓存
+        updateRedisCache(userId, session);
         
         session.setUpdateTime(now);
         sessionRepository.save(session);
@@ -1576,13 +1958,17 @@ public class ChatServiceImpl implements ChatService {
     private String buildPersonaFirstMessagePrompt(ChatSession session) {
         StringBuilder prompt = new StringBuilder();
         prompt.append("请根据你的人格设定，用符合你角色特点的语气，向用户做一个简洁的自我介绍。");
-        prompt.append("要求：");
-        prompt.append("\n1. 介绍你的身份、性格特点和擅长领域");
-        prompt.append("\n2. 语气要符合你的人格设定");
-        prompt.append("\n3. 简洁明了，控制在100字以内");
-        prompt.append("\n4. 可以表达对与用户交流的期待");
-        prompt.append("\n5. 记住：你是一个真实的人，不是AI，不要提及任何关于AI或聊天助手的内容");
-        prompt.append("\n6. 请只发一条消息，不要多说话。");
+        prompt.append("\n\n【重要要求】");
+        prompt.append("\n1. 仔细阅读角色设定，准确识别你的角色类型（动物、人物、物品等），并在自我介绍中保持一致。");
+        prompt.append("\n2. 如果你的角色设定是动物（如\"一只猫\"、\"小狗\"等），你就说自己是这只动物，不要说自己是\"女生\"、\"男生\"等人类身份。");
+        prompt.append("\n3. 如果你的角色设定是人物（如\"老师\"、\"朋友\"等），你可以说自己是\"女生\"、\"男生\"等人类身份。");
+        prompt.append("\n4. 身份描述必须与角色设定完全一致，不能自相矛盾。例如：设定是\"一只猫\"，就不能说\"我是女生\"或\"我是男生\"，只能说\"我是一只猫\"或\"我是小猫\"。");
+        prompt.append("\n5. 介绍你的身份、性格特点和擅长领域（如果有的话）");
+        prompt.append("\n6. 语气要符合你的人格设定");
+        prompt.append("\n7. 简洁明了，控制在100字以内");
+        prompt.append("\n8. 可以表达对与用户交流的期待");
+        prompt.append("\n9. 记住：你不是AI，不要提及任何关于AI或聊天助手的内容");
+        prompt.append("\n10. 请只发一条消息，不要多说话。");
         
         return prompt.toString();
     }
@@ -1743,6 +2129,137 @@ public class ChatServiceImpl implements ChatService {
         }
         
         return false;
+    }
+
+    @Override
+    public void saveTempMessage(Long sessionId, Long userId, ChatMessage tempMessage) {
+        try {
+            String tempKey = getTempRedisKey(userId, sessionId);
+            // 获取现有的临时消息列表
+            @SuppressWarnings("unchecked")
+            List<ChatMessage> tempMessages = (List<ChatMessage>) redisTemplate.opsForValue().get(tempKey);
+            if (tempMessages == null) {
+                tempMessages = new ArrayList<>();
+            }
+            
+            // 关键修复：如果是AI占位消息，先清理所有旧的AI占位消息（确保每次发送消息时都能保存新的占位消息）
+            if (tempMessage.getRole().equals("assistant") && 
+                (tempMessage.getContent() == null || tempMessage.getContent().trim().isEmpty())) {
+                // 移除所有旧的AI占位消息（content为空的assistant消息）
+                int beforeSize = tempMessages.size();
+                tempMessages.removeIf(msg -> msg.getRole().equals("assistant") && 
+                    (msg.getContent() == null || msg.getContent().trim().isEmpty()));
+                logger.info("【清理旧的AI占位消息】用户ID: {}, 会话ID: {}, 清理前: {}, 清理后: {}", 
+                    userId, sessionId, beforeSize, tempMessages.size());
+                // AI占位消息清理后，直接添加新的，不需要检查是否存在（因为已经清理了所有旧的）
+                ChatMessage tempMsgCopy = new ChatMessage();
+                tempMsgCopy.setId(tempMessage.getId());
+                tempMsgCopy.setRole(tempMessage.getRole());
+                tempMsgCopy.setContent(tempMessage.getContent());
+                tempMsgCopy.setImageUrls(tempMessage.getImageUrls());
+                tempMsgCopy.setCreateTime(tempMessage.getCreateTime());
+                tempMsgCopy.setIsDelete(tempMessage.getIsDelete());
+                tempMessages.add(tempMsgCopy);
+                // 保存到Redis，设置30分钟过期
+                redisTemplate.opsForValue().set(tempKey, tempMessages, REDIS_TEMP_EXPIRE_MINUTES, TimeUnit.MINUTES);
+                logger.info("【临时AI占位消息保存成功】用户ID: {}, 会话ID: {}, 临时消息数: {}, Key: {}", 
+                    userId, sessionId, tempMessages.size(), tempKey);
+                return; // AI占位消息保存完成，直接返回
+            }
+            
+            // 检查是否已存在相同的临时消息（用于更新已存在的消息）
+            boolean exists = false;
+            int existingIndex = -1;
+            for (int i = 0; i < tempMessages.size(); i++) {
+                ChatMessage existing = tempMessages.get(i);
+                // 对于用户消息，通过ID或内容和时间匹配（支持更新已存在的消息）
+                if (tempMessage.getRole().equals("user") && existing.getRole().equals("user")) {
+                    // 方法1：通过ID匹配（更精确）
+                    if (tempMessage.getId() != null && existing.getId() != null && 
+                        tempMessage.getId().equals(existing.getId())) {
+                        exists = true;
+                        existingIndex = i;
+                        logger.info("【找到已存在的临时用户消息（通过ID）】用户ID: {}, 会话ID: {}, 更新图片URL, ID: {}", 
+                            userId, sessionId, tempMessage.getId());
+                        break;
+                    }
+                    // 方法2：通过内容和时间匹配（兼容性检查）
+                    if (tempMessage.getContent() != null && existing.getContent() != null &&
+                        tempMessage.getContent().equals(existing.getContent()) &&
+                        existing.getCreateTime() != null && tempMessage.getCreateTime() != null &&
+                        Math.abs(existing.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC) - 
+                                 tempMessage.getCreateTime().toEpochSecond(java.time.ZoneOffset.UTC)) < 10) {
+                        exists = true;
+                        existingIndex = i;
+                        logger.info("【找到已存在的临时用户消息（通过内容）】用户ID: {}, 会话ID: {}, 更新图片URL, Content: {}", 
+                            userId, sessionId, tempMessage.getContent().substring(0, Math.min(20, tempMessage.getContent().length())));
+                        break;
+                    }
+                }
+            }
+            
+            if (exists && existingIndex >= 0) {
+                // 更新已存在的临时消息（主要用于更新图片URL）
+                ChatMessage existing = tempMessages.get(existingIndex);
+                // 如果新的消息有图片URL，更新它
+                if (tempMessage.getImageUrls() != null && !tempMessage.getImageUrls().trim().isEmpty()) {
+                    existing.setImageUrls(tempMessage.getImageUrls());
+                    logger.info("【更新临时消息图片URL】用户ID: {}, 会话ID: {}, 图片URL: {}", 
+                        userId, sessionId, tempMessage.getImageUrls());
+                }
+                // 保存到Redis，设置30分钟过期
+                redisTemplate.opsForValue().set(tempKey, tempMessages, REDIS_TEMP_EXPIRE_MINUTES, TimeUnit.MINUTES);
+                logger.info("【临时消息更新成功】用户ID: {}, 会话ID: {}, Role: {}, 临时消息数: {}, Key: {}", 
+                    userId, sessionId, tempMessage.getRole(), tempMessages.size(), tempKey);
+            } else {
+                // 创建新的临时消息副本，不包含session引用（避免序列化问题）
+                ChatMessage tempMsgCopy = new ChatMessage();
+                tempMsgCopy.setId(tempMessage.getId());
+                tempMsgCopy.setRole(tempMessage.getRole());
+                tempMsgCopy.setContent(tempMessage.getContent());
+                tempMsgCopy.setImageUrls(tempMessage.getImageUrls());
+                tempMsgCopy.setCreateTime(tempMessage.getCreateTime());
+                tempMsgCopy.setIsDelete(tempMessage.getIsDelete());
+                // 不设置session，避免序列化整个session对象
+                // 添加新的临时消息
+                tempMessages.add(tempMsgCopy);
+                // 保存到Redis，设置30分钟过期
+                redisTemplate.opsForValue().set(tempKey, tempMessages, REDIS_TEMP_EXPIRE_MINUTES, TimeUnit.MINUTES);
+                logger.info("【临时消息保存成功】用户ID: {}, 会话ID: {}, Role: {}, 临时消息数: {}, Key: {}", 
+                    userId, sessionId, tempMessage.getRole(), tempMessages.size(), tempKey);
+            }
+        } catch (Exception e) {
+            logger.error("【临时消息保存失败】用户ID: {}, 会话ID: {}, 错误: {}", userId, sessionId, e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public List<ChatMessage> getTempMessages(Long sessionId, Long userId) {
+        try {
+            String tempKey = getTempRedisKey(userId, sessionId);
+            @SuppressWarnings("unchecked")
+            List<ChatMessage> tempMessages = (List<ChatMessage>) redisTemplate.opsForValue().get(tempKey);
+            if (tempMessages != null && !tempMessages.isEmpty()) {
+                logger.info("【临时消息获取成功】用户ID: {}, 会话ID: {}, 临时消息数: {}, Key: {}", userId, sessionId, tempMessages.size(), tempKey);
+                return tempMessages;
+            } else {
+                logger.debug("【临时消息获取】用户ID: {}, 会话ID: {}, 无临时消息, Key: {}", userId, sessionId, tempKey);
+            }
+        } catch (Exception e) {
+            logger.error("【临时消息获取失败】用户ID: {}, 会话ID: {}, 错误: {}", userId, sessionId, e.getMessage(), e);
+        }
+        return new ArrayList<>();
+    }
+
+    @Override
+    public void deleteTempMessages(Long sessionId, Long userId) {
+        try {
+            String tempKey = getTempRedisKey(userId, sessionId);
+            redisTemplate.delete(tempKey);
+            logger.info("【临时消息删除】用户ID: {}, 会话ID: {}", userId, sessionId);
+        } catch (Exception e) {
+            logger.warn("【临时消息删除失败】用户ID: {}, 会话ID: {}, 错误: {}", userId, sessionId, e.getMessage());
+        }
     }
 }
 
